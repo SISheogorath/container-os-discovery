@@ -1,0 +1,268 @@
+---
+# ConfigMap: the exporter Python script
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: container-os-exporter-script
+  namespace: kube-system
+data:
+  exporter.py: |
+    #!/usr/bin/env python3
+    """
+    container-os-exporter: reads ContainerOSInfo CRDs and exposes Prometheus metrics.
+    Runs inside the cluster with the same ServiceAccount as the discovery DaemonSet.
+    """
+    import json
+    import os
+    import subprocess
+    import time
+    from http.server import HTTPServer, BaseHTTPRequestHandler
+    
+    PORT = int(os.environ.get("PORT", "9090"))
+    SCRAPE_INTERVAL = int(os.environ.get("SCRAPE_INTERVAL", "60"))
+    CRD_GROUP = "discovery.example.com"
+    CRD_PLURAL = "containerosinfos"
+    
+    METRICS_HELP = """
+    # HELP container_os_info Metadata about the base OS of each running container (value always 1)
+    # TYPE container_os_info gauge
+    # HELP container_os_distroless 1 if the container has no shell, 0 otherwise
+    # TYPE container_os_distroless gauge
+    # HELP container_os_total Total containers discovered per OS family and node
+    # TYPE container_os_total gauge
+    # HELP container_os_distroless_total Total distroless containers per node
+    # TYPE container_os_distroless_total gauge
+    # HELP container_os_last_updated_timestamp Unix timestamp of last CRD scan per node
+    # TYPE container_os_last_updated_timestamp gauge
+    """.strip()
+    
+    
+    def kubectl_get_cosinfos():
+        result = subprocess.run(
+            ["kubectl", "get", f"{CRD_PLURAL}.{CRD_GROUP}", "-o", "json"],
+            capture_output=True, text=True, timeout=10
+        )
+        if result.returncode != 0:
+            raise RuntimeError(f"kubectl failed: {result.stderr}")
+        return json.loads(result.stdout).get("items", [])
+    
+    
+    def escape_label(v):
+        return str(v).replace("\\", "\\\\").replace('"', '\\"').replace("\n", "\\n")
+    
+    
+    def build_metrics():
+        items = kubectl_get_cosinfos()
+        lines = [METRICS_HELP, ""]
+    
+        # Per-container info metrics
+        for item in items:
+            node = item.get("spec", {}).get("nodeName", "unknown")
+            last_updated = item.get("status", {}).get("lastUpdated", "")
+    
+            # Timestamp metric
+            if last_updated:
+                try:
+                    import datetime
+                    ts = datetime.datetime.fromisoformat(last_updated.replace("Z", "+00:00"))
+                    unix_ts = int(ts.timestamp())
+                    lines.append(
+                        f'container_os_last_updated_timestamp{{node="{escape_label(node)}"}} {unix_ts}'
+                    )
+                except Exception:
+                    pass
+    
+            containers = item.get("status", {}).get("containers", [])
+    
+            # Per-container labels
+            for c in containers:
+                labels = ",".join([
+                    f'node="{escape_label(node)}"',
+                    f'pod="{escape_label(c.get("podName",""))}"',
+                    f'namespace="{escape_label(c.get("podNamespace",""))}"',
+                    f'container="{escape_label(c.get("containerName",""))}"',
+                    f'os_id="{escape_label(c.get("osID",""))}"',
+                    f'os_version="{escape_label(c.get("osVersionID",""))}"',
+                    f'os_pretty="{escape_label(c.get("osPrettyName",""))}"',
+                    f'kernel="{escape_label(c.get("kernel",""))}"',
+                    f'method="{escape_label(c.get("method",""))}"',
+                    f'image="{escape_label(c.get("image","")[:100])}"',
+                ])
+                lines.append(f"container_os_info{{{labels}}} 1")
+                distroless_val = 1 if c.get("distroless") else 0
+                dl_labels = ",".join([
+                    f'node="{escape_label(node)}"',
+                    f'pod="{escape_label(c.get("podName",""))}"',
+                    f'namespace="{escape_label(c.get("podNamespace",""))}"',
+                    f'container="{escape_label(c.get("containerName",""))}"',
+                    f'os_id="{escape_label(c.get("osID",""))}"',
+                ])
+                lines.append(f"container_os_distroless{{{dl_labels}}} {distroless_val}")
+    
+            # Aggregated per-node/os totals
+            os_counts = {}
+            distroless_count = 0
+            for c in containers:
+                os_id = c.get("osID", "unknown")
+                os_counts[os_id] = os_counts.get(os_id, 0) + 1
+                if c.get("distroless"):
+                    distroless_count += 1
+    
+            for os_id, count in os_counts.items():
+                lines.append(
+                    f'container_os_total{{node="{escape_label(node)}",os_id="{escape_label(os_id)}"}} {count}'
+                )
+            lines.append(
+                f'container_os_distroless_total{{node="{escape_label(node)}"}} {distroless_count}'
+            )
+    
+        return "\n".join(lines) + "\n"
+    
+    
+    # Cache metrics so concurrent scrapes don't hammer kubectl
+    _cache = {"ts": 0, "data": ""}
+    
+    def get_metrics():
+        global _cache
+        now = time.time()
+        if now - _cache["ts"] > SCRAPE_INTERVAL:
+            try:
+                _cache["data"] = build_metrics()
+                _cache["ts"] = now
+            except Exception as e:
+                _cache["data"] = f"# ERROR: {e}\n"
+                _cache["ts"] = now
+        return _cache["data"]
+    
+    
+    class Handler(BaseHTTPRequestHandler):
+        def do_GET(self):
+            if self.path in ("/metrics", "/"):
+                body = get_metrics().encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "text/plain; version=0.0.4; charset=utf-8")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+            elif self.path == "/healthz":
+                self.send_response(200)
+                self.end_headers()
+                self.wfile.write(b"ok")
+            else:
+                self.send_response(404)
+                self.end_headers()
+    
+        def log_message(self, fmt, *args):
+            print(f"[{self.log_date_time_string()}] {fmt % args}")
+    
+    
+    if __name__ == "__main__":
+        print(f"container-os-exporter listening on :{PORT}")
+        HTTPServer(("", PORT), Handler).serve_forever()
+
+---
+# Service: expose the exporter for Prometheus scraping
+apiVersion: v1
+kind: Service
+metadata:
+  name: container-os-exporter
+  namespace: kube-system
+  labels:
+    app: container-os-exporter
+  annotations:
+    prometheus.io/scrape: "true"
+    prometheus.io/port: "9090"
+    prometheus.io/path: "/metrics"
+spec:
+  selector:
+    app: container-os-exporter
+  ports:
+    - name: metrics
+      port: 9090
+      targetPort: 9090
+
+---
+# Deployment: single replica, reads CRDs via kubectl
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: container-os-exporter
+  namespace: kube-system
+  labels:
+    app: container-os-exporter
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: container-os-exporter
+  template:
+    metadata:
+      labels:
+        app: container-os-exporter
+      annotations:
+        prometheus.io/scrape: "true"
+        prometheus.io/port: "9090"
+    spec:
+      serviceAccountName: container-os-discovery   # reuse existing SA — already has cosinfo get/list
+      containers:
+        - name: exporter
+          image: alpine/k8s:1.29.2   # has kubectl + python3
+          command: ["python3", "/app/exporter.py"]
+          env:
+            - name: PORT
+              value: "9090"
+            - name: SCRAPE_INTERVAL
+              value: "60"
+          securityContext:
+            readOnlyRootFilesystem: false
+          ports:
+            - containerPort: 9090
+              name: metrics
+          volumeMounts:
+            - name: script
+              mountPath: /app
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: 9090
+            initialDelaySeconds: 5
+            periodSeconds: 15
+          readinessProbe:
+            httpGet:
+              path: /healthz
+              port: 9090
+            initialDelaySeconds: 3
+          resources:
+            requests:
+              cpu: 10m
+              memory: 32Mi
+            limits:
+              cpu: 100m
+              memory: 64Mi
+      volumes:
+        - name: script
+          configMap:
+            name: container-os-exporter-script
+
+---
+# ServiceMonitor for Prometheus Operator (if you have it)
+# If using kube-prometheus-stack, this auto-registers the scrape target.
+# Skip this if you're using plain Prometheus with annotations-based discovery.
+apiVersion: monitoring.coreos.com/v1
+kind: ServiceMonitor
+metadata:
+  name: container-os-exporter
+  namespace: monitoring        # must live in same namespace as Prometheus Operator
+  labels:
+    release: prometheus        # must match: helm list -n monitoring
+spec:
+  namespaceSelector:
+    matchNames:
+      - kube-system            # where the exporter Service lives
+  selector:
+    matchLabels:
+      app: container-os-exporter
+  endpoints:
+    - port: metrics
+      interval: 30s
+      path: /metrics

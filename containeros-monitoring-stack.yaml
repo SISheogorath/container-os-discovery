@@ -1,0 +1,36 @@
+# Quick Prometheus + Grafana stack for kind using kube-prometheus-stack
+# Install with Helm, then import the dashboard JSON via the Grafana UI or provisioning.
+
+---
+# Add the helm repo and install:
+#
+#   helm repo add prometheus-community https://prometheus-community.github.io/helm-charts
+#   helm repo update
+#   helm install prometheus prometheus-community/kube-prometheus-stack \
+#     --namespace monitoring --create-namespace \
+#     --set grafana.adminPassword=admin \
+#     --set prometheus.prometheusSpec.podMonitorSelectorNilUsesHelmValues=false \
+#     --set prometheus.prometheusSpec.serviceMonitorSelectorNilUsesHelmValues=false
+#
+# Access Grafana:
+#   kubectl port-forward -n monitoring svc/prometheus-grafana 3000:80
+#   open http://localhost:3000  (admin / admin)
+#
+# Access Prometheus:
+#   kubectl port-forward -n monitoring svc/prometheus-kube-prometheus-prometheus 9090:9090
+
+---
+# Grafana dashboard ConfigMap — auto-provisions the dashboard on startup
+# Place this in the monitoring namespace BEFORE or AFTER helm install;
+# Grafana will pick it up via its sidecar.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: container-os-dashboard
+  namespace: monitoring
+  labels:
+    grafana_dashboard: "1"    # This label triggers the Grafana sidecar to import it
+data:
+  container-os-inventory.json: |
+    # Paste the contents of containeros-grafana-dashboard.json here,
+    # or use the import button in the Grafana UI (Dashboards → Import → Upload JSON)

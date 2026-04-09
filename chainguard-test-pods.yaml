@@ -1,0 +1,114 @@
+# Chainguard test workloads
+# cgr.dev/chainguard/static has NO shell at all — use a grpc-health-probe or
+# just let it crash-loop; we can still inspect its /proc/<PID>/root.
+# For a reliable sleep-forever we use images that have an entrypoint.
+
+---
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: chainguard-test
+
+---
+# wolfi-base: has /bin/sh and /etc/os-release (ID=wolfi)
+apiVersion: v1
+kind: Pod
+metadata:
+  name: cg-wolfi-base
+  namespace: chainguard-test
+  labels:
+    app: chainguard-test
+    image-type: wolfi-base
+spec:
+  restartPolicy: Always
+  containers:
+    - name: wolfi
+      image: cgr.dev/chainguard/wolfi-base:latest
+      command: ["sh", "-c", "sleep 99999"]
+      resources:
+        requests: {cpu: 10m, memory: 16Mi}
+        limits:   {cpu: 50m, memory: 32Mi}
+
+---
+# static: truly empty — no shell, no os-release, no libc
+# We use the default entrypoint (it will exit immediately and crash-loop,
+# but the discovery agent reads /proc/<PID>/root before it exits,
+# or falls back to image-name heuristic)
+# Better: use cgr.dev/chainguard/busybox which is static + busybox shell
+apiVersion: v1
+kind: Pod
+metadata:
+  name: cg-busybox
+  namespace: chainguard-test
+  labels:
+    app: chainguard-test
+    image-type: static-busybox
+spec:
+  restartPolicy: Always
+  containers:
+    - name: busybox
+      image: cgr.dev/chainguard/busybox:latest
+      command: ["sh", "-c", "sleep 99999"]
+      resources:
+        requests: {cpu: 10m, memory: 16Mi}
+        limits:   {cpu: 50m, memory: 32Mi}
+
+---
+# nginx: wolfi-based, no shell, nginx runs as PID1
+apiVersion: v1
+kind: Pod
+metadata:
+  name: cg-nginx
+  namespace: chainguard-test
+  labels:
+    app: chainguard-test
+    image-type: nginx-wolfi
+spec:
+  restartPolicy: Always
+  containers:
+    - name: nginx
+      image: cgr.dev/chainguard/nginx:latest
+      ports:
+        - containerPort: 8080
+      resources:
+        requests: {cpu: 10m, memory: 32Mi}
+        limits:   {cpu: 100m, memory: 64Mi}
+
+---
+# python: wolfi-based, python as entrypoint
+apiVersion: v1
+kind: Pod
+metadata:
+  name: cg-python
+  namespace: chainguard-test
+  labels:
+    app: chainguard-test
+    image-type: python-wolfi
+spec:
+  restartPolicy: Always
+  containers:
+    - name: python
+      image: cgr.dev/chainguard/python:latest
+      command: ["python", "-c", "import time; time.sleep(99999)"]
+      resources:
+        requests: {cpu: 10m, memory: 32Mi}
+        limits:   {cpu: 100m, memory: 64Mi}
+
+---
+# go-fips: a static Go binary on wolfi — good distroless test
+apiVersion: v1
+kind: Pod
+metadata:
+  name: cg-hello
+  namespace: chainguard-test
+  labels:
+    app: chainguard-test
+    image-type: go-static
+spec:
+  restartPolicy: Always
+  containers:
+    - name: hello
+      image: cgr.dev/chainguard/hello-world:latest
+      resources:
+        requests: {cpu: 10m, memory: 16Mi}
+        limits:   {cpu: 50m, memory: 32Mi}

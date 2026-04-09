@@ -1,0 +1,107 @@
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: container-os-discovery
+  namespace: kube-system
+
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: container-os-discovery
+rules:
+  - apiGroups: ["discovery.example.com"]
+    resources: ["containerosinfos"]
+    verbs: ["get", "list", "create", "update", "patch"]
+  - apiGroups: ["discovery.example.com"]
+    resources: ["containerosinfos/status"]
+    verbs: ["get", "update", "patch"]
+  - apiGroups: [""]
+    resources: ["pods"]
+    verbs: ["get", "list"]
+  - apiGroups: [""]
+    resources: ["nodes"]
+    verbs: ["get"]
+
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: container-os-discovery
+subjects:
+  - kind: ServiceAccount
+    name: container-os-discovery
+    namespace: kube-system
+roleRef:
+  kind: ClusterRole
+  name: container-os-discovery
+  apiGroup: rbac.authorization.k8s.io
+
+---
+apiVersion: apps/v1
+kind: DaemonSet
+metadata:
+  name: container-os-discovery
+  namespace: kube-system
+  labels:
+    app: container-os-discovery
+spec:
+  selector:
+    matchLabels:
+      app: container-os-discovery
+  template:
+    metadata:
+      labels:
+        app: container-os-discovery
+    spec:
+      serviceAccountName: container-os-discovery
+      hostPID: true          # Required: lets us see host process tree
+      hostNetwork: true      # Required for crictl socket access
+      tolerations:
+        - operator: Exists   # Run on all nodes including control plane
+      containers:
+        - name: discovery
+          image: alpine/k8s:1.29.2   # has kubectl + bash + python3, writable rootfs
+          command: ["/bin/bash", "/scripts/discover.sh"]
+          env:
+            - name: NODE_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: spec.nodeName
+            - name: INTERVAL
+              value: "120"   # Re-scan every 2 minutes
+          securityContext:
+            privileged: true                 # Required for nsenter
+            readOnlyRootFilesystem: false    # bitnami sets this true by default; override it
+          volumeMounts:
+            - name: scripts
+              mountPath: /scripts
+            - name: proc
+              mountPath: /host/proc
+              readOnly: true
+            - name: run
+              mountPath: /host/run   # IMPORTANT: do NOT mount at /run — that masks /var/run
+              readOnly: true
+            - name: tmp
+              mountPath: /tmp
+          resources:
+            requests:
+              cpu: 50m
+              memory: 64Mi
+            limits:
+              cpu: 200m
+              memory: 128Mi
+      volumes:
+        - name: scripts
+          configMap:
+            name: container-os-discovery-scripts
+            defaultMode: 0755
+        - name: proc
+          hostPath:
+            path: /proc
+        - name: run
+          hostPath:
+            path: /run
+        - name: tmp
+          emptyDir: {}

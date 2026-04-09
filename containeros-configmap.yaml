@@ -1,0 +1,318 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: container-os-discovery-scripts
+  namespace: kube-system
+data:
+  discover.sh: |
+    #!/bin/bash
+    set -euo pipefail
+
+    INTERVAL="${INTERVAL:-120}"
+    NODE_NAME="${NODE_NAME:-$(hostname)}"
+    CRD_GROUP="discovery.example.com"
+    CRD_VERSION="v1alpha1"
+    CRD_PLURAL="containerosinfos"
+    RESOURCE_NAME="node-$(echo "$NODE_NAME" | tr '.' '-' | tr '_' '-' | tr '[:upper:]' '[:lower:]')"
+    CRICTL_BIN="/tmp/crictl"
+
+    log() { echo "[$(date -u +%Y-%m-%dT%H:%M:%SZ)] $*"; }
+
+    bootstrap_crictl() {
+      if command -v crictl &>/dev/null; then
+        CRICTL_BIN=$(command -v crictl)
+        log "crictl found at $CRICTL_BIN"
+        return 0
+      fi
+      if [ -x "$CRICTL_BIN" ]; then
+        log "crictl already at $CRICTL_BIN"
+        return 0
+      fi
+      log "Installing crictl..."
+      local version="v1.29.0"
+      local arch
+      arch=$(uname -m)
+      case "$arch" in
+        x86_64)  arch="amd64" ;;
+        aarch64) arch="arm64" ;;
+        *)       log "Unknown arch: $arch"; return 1 ;;
+      esac
+      local url="https://github.com/kubernetes-sigs/cri-tools/releases/download/${version}/crictl-${version}-linux-${arch}.tar.gz"
+      if command -v wget &>/dev/null; then
+        wget -qO- "$url" | tar -xz -C /tmp crictl
+      elif command -v curl &>/dev/null; then
+        curl -sL "$url" | tar -xz -C /tmp crictl
+      else
+        log "ERROR: no wget or curl"
+        return 1
+      fi
+      chmod +x "$CRICTL_BIN"
+      log "crictl installed: $($CRICTL_BIN --version)"
+    }
+
+    find_crictl_socket() {
+      for sock in \
+        /host/run/containerd/containerd.sock \
+        /host/run/crio/crio.sock \
+        /run/containerd/containerd.sock \
+        /run/crio/crio.sock \
+        /run/docker.sock; do
+        [ -S "$sock" ] && echo "$sock" && return
+      done
+      echo ""
+    }
+
+    discover_containers() {
+      local socket="$1"
+      local kernel
+      kernel=$(awk '{print $3}' /host/proc/version 2>/dev/null || echo "unknown")
+
+      local cri_output
+      cri_output=$("$CRICTL_BIN" --runtime-endpoint "unix://${socket}" ps --output json 2>/dev/null) || {
+        log "ERROR: crictl ps failed"
+        return 1
+      }
+
+      echo "$cri_output" | \
+        KERNEL="$kernel" \
+        SOCK="$socket" \
+        CRICTL="$CRICTL_BIN" \
+        python3 /scripts/parse_containers.py
+    }
+
+    update_crd() {
+      local containers_json="$1"
+      local now
+      now=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+
+      python3 - <<PATCHEOF
+    import json, subprocess, sys
+
+    patch = {
+      "apiVersion": "${CRD_GROUP}/${CRD_VERSION}",
+      "kind": "ContainerOSInfo",
+      "metadata": {"name": "${RESOURCE_NAME}"},
+      "spec": {"nodeName": "${NODE_NAME}"},
+      "status": {
+        "lastUpdated": "${now}",
+        "containers": json.loads("""$containers_json""")
+      }
+    }
+
+    with open("/tmp/cosinfo-patch.json", "w") as f:
+        json.dump(patch, f)
+    PATCHEOF
+
+      if kubectl get "${CRD_PLURAL}.${CRD_GROUP}" "${RESOURCE_NAME}" &>/dev/null; then
+        kubectl patch "${CRD_PLURAL}.${CRD_GROUP}" "${RESOURCE_NAME}" \
+          --type=merge --patch-file /tmp/cosinfo-patch.json
+        kubectl patch "${CRD_PLURAL}.${CRD_GROUP}" "${RESOURCE_NAME}" \
+          --subresource=status --type=merge \
+          --patch-file /tmp/cosinfo-patch.json
+      else
+        kubectl apply -f /tmp/cosinfo-patch.json
+      fi
+    }
+
+    log "Starting container OS discovery on node: ${NODE_NAME}"
+
+    for attempt in 1 2 3; do
+      bootstrap_crictl && break
+      log "crictl install attempt $attempt failed, retrying..."
+      sleep 5
+    done
+
+    if [ ! -x "$CRICTL_BIN" ] && ! command -v crictl &>/dev/null; then
+      log "FATAL: could not install crictl"
+      exit 1
+    fi
+
+    CRI_SOCK=$(find_crictl_socket)
+    if [ -z "$CRI_SOCK" ]; then
+      log "FATAL: no container runtime socket found"
+      exit 1
+    fi
+    log "Using runtime socket: $CRI_SOCK"
+
+    while true; do
+      log "Scanning containers..."
+      containers_json=$(discover_containers "$CRI_SOCK") || {
+        log "Discovery failed, retrying in ${INTERVAL}s"
+        sleep "$INTERVAL"
+        continue
+      }
+
+      if [ -n "$containers_json" ] && [ "$containers_json" != "null" ]; then
+        update_crd "$containers_json"
+        count=$(echo "$containers_json" | python3 -c "import json,sys; print(len(json.load(sys.stdin)))" 2>/dev/null || echo "?")
+        log "Updated CRD for node ${NODE_NAME} — ${count} containers"
+      else
+        log "No running containers found"
+      fi
+
+      sleep "$INTERVAL"
+    done
+
+  parse_containers.py: |
+    import json, sys, os, subprocess
+
+    data = json.load(sys.stdin)
+    containers = data.get("containers", [])
+    kernel = os.environ.get("KERNEL", "unknown")
+    socket = os.environ.get("SOCK", "")
+    crictl = os.environ.get("CRICTL", "crictl")
+    results = []
+
+    for c in containers:
+        cid    = c.get("id", "")
+        image  = c.get("image", {}).get("image", "")
+        cname  = c.get("metadata", {}).get("name", "")
+        pod_id = c.get("podSandboxId", "")
+
+        if c.get("state", "") != "CONTAINER_RUNNING":
+            continue
+
+        pid = None
+        try:
+            raw = subprocess.check_output(
+                [crictl, "--runtime-endpoint", f"unix://{socket}",
+                 "inspect", "--output", "json", cid],
+                stderr=subprocess.DEVNULL, timeout=5
+            )
+            info = json.loads(raw)
+            pid = (info.get("info") or {}).get("pid") or \
+                  (info.get("status") or {}).get("pid") or \
+                  info.get("pid")
+            pid = int(pid) if pid else None
+        except Exception:
+            pass
+
+        pod_name, pod_ns = "unknown", "unknown"
+        try:
+            raw = subprocess.check_output(
+                [crictl, "--runtime-endpoint", f"unix://{socket}",
+                 "inspectp", "--output", "json", pod_id],
+                stderr=subprocess.DEVNULL, timeout=5
+            )
+            pod_info = json.loads(raw)
+            pod_name = (pod_info.get("status") or {}).get("metadata", {}).get("name", "unknown")
+            pod_ns   = (pod_info.get("status") or {}).get("metadata", {}).get("namespace", "unknown")
+        except Exception:
+            pass
+
+        os_id, version_id, pretty_name, distroless, method = "unknown", "", "Unknown", False, "unknown"
+
+        if pid:
+            for os_path in [
+                f"/host/proc/{pid}/root/etc/os-release",
+                f"/host/proc/{pid}/root/usr/lib/os-release",
+            ]:
+                try:
+                    with open(os_path) as f:
+                        for line in f:
+                            line = line.strip()
+                            if line.startswith("ID="):
+                                os_id = line[3:].strip('"')
+                            elif line.startswith("VERSION_ID="):
+                                version_id = line[11:].strip('"')
+                            elif line.startswith("PRETTY_NAME="):
+                                pretty_name = line[12:].strip('"')
+                    method = "os-release"
+                    # Detect distroless: os-release exists but no shell in image
+                    shell_exists = any(
+                        os.path.exists(f"/host/proc/{pid}/root{sh}")
+                        for sh in ["/bin/sh", "/bin/bash", "/usr/bin/sh", "/usr/bin/bash", "/busybox/sh"]
+                    )
+                    distroless = not shell_exists
+                    break
+                except (FileNotFoundError, PermissionError):
+                    continue
+
+        # Try OCI image labels first (works for digest-only refs)
+        if method == "unknown" and pid:
+            try:
+                raw = subprocess.check_output(
+                    [crictl, "--runtime-endpoint", f"unix://{socket}",
+                     "inspect", "--output", "json", cid],
+                    stderr=subprocess.DEVNULL, timeout=5
+                )
+                info = json.loads(raw)
+                # Image labels are in info.status.image.spec.annotations or info.info.config.Labels
+                labels = (
+                    (info.get("status") or {}).get("image", {}).get("spec", {}).get("annotations", {})
+                    or (info.get("info") or {}).get("config", {}).get("Labels", {})
+                    or {}
+                )
+                img_name = (
+                    labels.get("org.opencontainers.image.title", "")
+                    or labels.get("org.opencontainers.image.name", "")
+                    or labels.get("name", "")
+                )
+                img_vendor = labels.get("org.opencontainers.image.vendor", "")
+                img_version_label = labels.get("org.opencontainers.image.version", "")
+
+                # Use image name from OCI labels if available
+                if img_name:
+                    image = img_name.lower()
+                    if img_version_label and not version_id:
+                        version_id = img_version_label
+            except Exception:
+                pass
+
+        if method == "unknown":
+            img = image.lower()
+            # Chainguard/Wolfi
+            if "cgr.dev/chainguard" in img or "chainguard" in img:
+                distroless = True
+                os_id = "wolfi"
+                if   "static"  in img: pretty_name = "Chainguard Static (Wolfi/empty)"
+                elif "busybox" in img: pretty_name = "Chainguard Busybox (Wolfi)"
+                elif "nginx"   in img: pretty_name = "Chainguard Nginx (Wolfi)"
+                elif "python"  in img: pretty_name = "Chainguard Python (Wolfi)"
+                elif "jre"     in img: pretty_name = "Chainguard JRE (Wolfi)"
+                elif "node"    in img: pretty_name = "Chainguard Node.js (Wolfi)"
+                elif "go"      in img: pretty_name = "Chainguard Go (Wolfi)"
+                elif "hello"   in img: pretty_name = "Chainguard Hello-World (Wolfi)"
+                else:                  pretty_name = "Chainguard image (Wolfi)"
+            # Google Distroless
+            elif "distroless" in img:
+                os_id, distroless = "debian", True
+                if   "java"   in img: pretty_name = "Google Distroless Java (Debian)"
+                elif "python" in img: pretty_name = "Google Distroless Python (Debian)"
+                elif "nodejs" in img: pretty_name = "Google Distroless Node.js (Debian)"
+                else:                 pretty_name = "Google Distroless (Debian)"
+            # Common monitoring/infra images (often digest-only refs)
+            elif "prometheus" in img and "config-reloader" not in img:
+                os_id, pretty_name = "debian", "Prometheus (Debian base)"
+            elif "config-reloader" in img:
+                os_id, pretty_name = "debian", "Config Reloader (Debian base)"
+            elif "alertmanager" in img:
+                os_id, pretty_name = "debian", "Alertmanager (Debian base)"
+            elif "kube-state-metrics" in img:
+                os_id, pretty_name = "debian", "Kube State Metrics (Debian base)"
+            elif "node-exporter" in img:
+                os_id, pretty_name = "debian", "Node Exporter (Debian base)"
+            elif "grafana" in img:
+                os_id, pretty_name = "ubuntu", "Grafana (Ubuntu base)"
+            elif "kube-rbac-proxy" in img:
+                os_id, pretty_name = "debian", "Kube RBAC Proxy (Debian base)"
+            # Standard bases
+            elif "alpine"  in img: os_id, pretty_name = "alpine", "Alpine Linux"
+            elif "ubuntu"  in img: os_id, pretty_name = "ubuntu", "Ubuntu"
+            elif "debian"  in img: os_id, pretty_name = "debian", "Debian"
+            elif "centos"  in img: os_id, pretty_name = "centos", "CentOS"
+            elif "fedora"  in img: os_id, pretty_name = "fedora", "Fedora"
+            elif "ubi"     in img: os_id, pretty_name = "rhel",   "Red Hat UBI"
+            elif "scratch" in img: os_id, pretty_name, distroless = "scratch", "Scratch (empty)", True
+            method = "image-name-heuristic"
+
+        results.append({
+            "podName": pod_name, "podNamespace": pod_ns,
+            "containerName": cname, "containerID": cid,
+            "pid": pid or 0, "image": image,
+            "osID": os_id, "osVersionID": version_id,
+            "osPrettyName": pretty_name, "kernel": kernel,
+            "method": method, "distroless": distroless,
+        })
+
+    print(json.dumps(results))

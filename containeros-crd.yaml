@@ -1,0 +1,80 @@
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  name: containerosinfos.discovery.example.com
+spec:
+  group: discovery.example.com
+  versions:
+    - name: v1alpha1
+      served: true
+      storage: true
+      schema:
+        openAPIV3Schema:
+          type: object
+          properties:
+            spec:
+              type: object
+              properties:
+                nodeName:
+                  type: string
+                  description: Node this report is for
+            status:
+              type: object
+              properties:
+                lastUpdated:
+                  type: string
+                  format: date-time
+                containers:
+                  type: array
+                  items:
+                    type: object
+                    properties:
+                      podName:
+                        type: string
+                      podNamespace:
+                        type: string
+                      containerName:
+                        type: string
+                      containerID:
+                        type: string
+                      pid:
+                        type: integer
+                      image:
+                        type: string
+                      osID:
+                        type: string
+                        description: e.g. "ubuntu", "debian", "alpine", "unknown"
+                      osVersionID:
+                        type: string
+                        description: e.g. "22.04"
+                      osPrettyName:
+                        type: string
+                        description: Full pretty name from /etc/os-release
+                      kernel:
+                        type: string
+                        description: Kernel version from uname
+                      method:
+                        type: string
+                        description: How OS was detected (os-release, image-label, proc-fallback)
+                      distroless:
+                        type: boolean
+                        description: True if no shell or /etc/os-release found
+      subresources:
+        status: {}
+      additionalPrinterColumns:
+        - name: Node
+          type: string
+          jsonPath: .spec.nodeName
+        - name: Containers
+          type: integer
+          jsonPath: .status.containers.length
+        - name: Last Updated
+          type: string
+          jsonPath: .status.lastUpdated
+  scope: Cluster
+  names:
+    plural: containerosinfos
+    singular: containerosinfo
+    kind: ContainerOSInfo
+    shortNames:
+      - cosinfo
