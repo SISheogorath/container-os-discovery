@@ -4,6 +4,8 @@ Discovers the base OS of every running container in a Kubernetes cluster — inc
 
 Works by reading `/proc/<PID>/root/etc/os-release` from the host's proc filesystem via a privileged DaemonSet, so no `exec` into the container is ever needed.
 
+![Grafana Dashboard](dashboard/grafana-dashboard.png)
+
 ---
 
 ## How it works
